@@ -127,6 +127,8 @@ Checking these paths manually is the most reliable regression guard because ther
 - Keep an eye on `state.pageCache` size; clearing it before re-rendering prevents stale page data after zoom changes.
 - When adding new keyboard shortcuts, describe them in the keybind overlay markup and make sure they fire immediately (there is no multi-key chord/combo window today).
 - Run manual scroll tests to confirm `updateCurrentPageFromScroll` correctly updates `state.currentPage` after dynamic layout changes.
+- Rendering is deliberately serial: `rerenderRenderedPages` is single-flight, the render pool yields between pages, and the text-content warm-up is issued *after* `getOperatorList()`. Moving that warm-up earlier queues worker work ahead of the operator list and delays first paint.
+- `getSharedTextContent` caches text content per page (it never changes with scale or rotation), so render paths should not call `page.getTextContent()` directly.
 - Document any new instrumentation in README so future agents know what to expect from the JS console.
 - If canvas filtering slows rendering, adjust `applyZenFilter` heuristics rather than adding heavy instrumentation.
 

@@ -430,7 +430,7 @@ To refresh the vendored files after changing the pinned version:
 
 1. The **launcher** (`launch.sh` / `launch.ps1`) copies the requested PDF into a temporary directory alongside `viewer.html`, then starts `zen-server.py` bound to `127.0.0.1` on an ephemeral port (port 0 bind, no race). The server exits automatically after 30 minutes without requests.
 2. **PDF.js** (bundled in `vendor/`) parses each page and renders it as **SVG by default** for vector-sharp browser/pinch zoom.
-3. A **text layer** is rendered on top using `renderTextLayer`, making text selectable and copyable.
+3. A **text layer** is rendered on top using `renderTextLayer`, making text selectable and copyable. Text content is fetched once per page and cached (it never changes with scale or rotation), and the fetch is started after the page's operator list so the PDF.js worker parses text while the main thread converts the page to SVG.
 4. In **Zen mode with SVG backend**, a filter-based SVG path is used for dark rendering. This keeps SVG sharpness but may look different from the older pixel-heuristic Zen filter.
 5. A high-DPI `<canvas>` path is still used when `svg=0` is set or when SVG rendering is unavailable.
 6. A **display-scale debounce** (180 ms) watches window/viewport changes. Pinch-only viewport zoom avoids full rerender in SVG mode; layout changes rerender in place to reduce flashing. A **render token** ensures stale render passes are discarded when a new one starts.
