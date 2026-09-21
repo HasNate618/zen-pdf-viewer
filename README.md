@@ -43,7 +43,7 @@ A lightweight, keyboard-first PDF viewer built on PDF.js. It runs entirely in yo
 ## Requirements
 
 | Dependency | Notes |
-|---|---|
+| --- | --- |
 | **Python 3** | Ships with macOS 12+; install from python.org on Windows; `python3` on Linux |
 | **Modern browser** | Chrome, Firefox, Safari, Zen Browser, Edge — anything that supports PDF.js |
 | **curl** (Linux/macOS) | Used by the launcher to download remote PDFs; wget works too |
@@ -266,6 +266,7 @@ The easiest method is to create a minimal Automator app that wraps the launcher,
 From then on, double-clicking any PDF will launch the viewer.
 
 > **Alternative (command line):** If you have the `duti` tool (`brew install duti`), run:
+>
 > ```bash
 > # First find the bundle ID of your app after saving it:
 > mdls -name kMDItemCFBundleIdentifier /Applications/Zen\ PDF\ Viewer.app
@@ -318,7 +319,7 @@ The launcher copies the PDF into a temporary directory, starts a local HTTP serv
 ## Keyboard Shortcuts
 
 | Key | Action |
-|---|---|
+| --- | --- |
 | `J` / `PageDown` | Next page |
 | `K` / `PageUp` | Previous page |
 | `j` / `k` / `h` / `l` | Scroll down / up / left / right |
@@ -358,7 +359,7 @@ http://127.0.0.1:PORT/viewer.html?file=doc.pdf&zen=1&imgcolor=0&page=42&fit=full
 ```
 
 | Parameter | Default | Description |
-|---|---|---|
+| --- | --- | --- |
 | `file` | *(required)* | Filename served from the same local server |
 | `zen` | `1` | Zen mode: `1` = enabled, `0` = disabled |
 | `imgcolor` | `1` | Preserve image colors in Zen mode: `1` = keep (default), `0` = recolor |
@@ -367,7 +368,7 @@ http://127.0.0.1:PORT/viewer.html?file=doc.pdf&zen=1&imgcolor=0&page=42&fit=full
 | `page` | `1` | Open at this page number (1-based) |
 | `fit` | `default` | Initial scale: `default` = portrait docs cap at ~120 DPI; `full` or `width` = fit page to window width (same as `w`) |
 | `fullwidth` | `0` | Alias for `fit=full`: `1` or `true` |
-| `svg` | `1` | Rendering backend preference: `1` = SVG-first (vector), `0` = force canvas |
+| `svg` | `1` | Rendering backend preference: `1` = SVG-first (vector), `0` = force canvas. Canvas is usually much faster on font-heavy decks (SVG inlines font data per page) at the cost of sharpness when zoomed |
 | `fg` | `#e6e6e6` | Foreground/text color (URL-encoded hex) |
 | `embed` | `0` | Embed mode for iframe hosts: `1` = enabled |
 | `credentials` | same as `embed` | Send cookies on PDF fetch: `1` = on, `0` = off |

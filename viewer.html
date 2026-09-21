@@ -353,6 +353,7 @@ input[type="range"] { accent-color: #4ade7f; }
   state.renderPassId = 0;
   state.activeRenderCenter = null;
   state.pageSizesGeneration = 0;
+  state.layoutGeneration = 0;
 
   function clamp(v, min, max) {
     return Math.min(max, Math.max(min, v));
@@ -1218,10 +1219,12 @@ input[type="range"] { accent-color: #4ade7f; }
   async function renderPagesWithPool(pageNumbers, token, onRendered, { forceRerender = false } = {}) {
     const concurrency = Math.min(getEffectiveRenderConcurrency(), pageNumbers.length);
     if (concurrency === 0) return;
+    const layoutGeneration = state.layoutGeneration;
     let nextIndex = 0;
 
     async function worker() {
       while (true) {
+        // A moved center stops this pass from starting more pages...
         if (token !== state.renderToken) return;
         const idx = nextIndex++;
         if (idx >= pageNumbers.length) return;
@@ -1230,9 +1233,14 @@ input[type="range"] { accent-color: #4ade7f; }
           touchRenderedPageMru(pageNo);
           continue;
         }
-        const pageNode = await renderPage(pageNo);
-        if (token !== state.renderToken) return;
-        await onRendered(pageNo, pageNode);
+        const result = await renderPage(pageNo);
+        // ...but a page that already finished is still valid when only the
+        // center moved. Only a scale/rotation/mode change invalidates it.
+        if (layoutGeneration !== state.layoutGeneration) return;
+        await onRendered(pageNo, result.shell);
+        if (result.decorate && layoutGeneration === state.layoutGeneration) {
+          void result.decorate();
+        }
       }
     }
 
@@ -1395,9 +1403,6 @@ input[type="range"] { accent-color: #4ade7f; }
     shell.style.width = `${layoutViewport.width}px`;
     shell.style.height = `${layoutViewport.height}px`;
 
-    const textLayer = document.createElement("div");
-    textLayer.className = "textLayer";
-
     if (backend === "svg") {
       try {
         await renderSvgLayer(page, renderViewport, shell);
@@ -1416,10 +1421,18 @@ input[type="range"] { accent-color: #4ade7f; }
       shell.dataset.renderer = "canvas";
     }
 
-    await renderTextLayer(page, layoutViewport, textLayer);
-    shell.appendChild(textLayer);
-    await renderAnnotationLayer(page, layoutViewport, shell);
-    return shell;
+    // Text and annotation layers are invisible (selection/links only), so they
+    // must not hold up first paint. The shell is inserted as soon as the page
+    // content exists; decorate() attaches the remaining layers afterwards.
+    const decorate = async () => {
+      const textLayer = document.createElement("div");
+      textLayer.className = "textLayer";
+      await renderTextLayer(page, layoutViewport, textLayer);
+      shell.appendChild(textLayer);
+      await renderAnnotationLayer(page, layoutViewport, shell);
+    };
+
+    return { shell, decorate };
   }
 
   function getViewportAnchor() {
@@ -1574,7 +1587,6 @@ input[type="range"] { accent-color: #4ade7f; }
       const order = buildRenderOrder(end - start + 1, center - start + 1)
         .map((idx) => idx + start - 1);
       await renderPagesWithPool(order, token, async (pageNo, pageNode) => {
-        if (token !== state.renderToken) return;
         swapPageShell(pageNo, pageNode);
         state.renderedPages.add(pageNo);
         touchRenderedPageMru(pageNo);
@@ -1600,7 +1612,6 @@ input[type="range"] { accent-color: #4ade7f; }
     const order = buildRenderOrder(total, center);
 
     await renderPagesWithPool(order, token, async (pageNo, pageNode) => {
-      if (token !== state.renderToken) return;
       swapPageShell(pageNo, pageNode);
       state.renderedPages.add(pageNo);
     });
@@ -1715,12 +1726,12 @@ input[type="range"] { accent-color: #4ade7f; }
 
     state.pageSizes.clear();
     state.pageSizesGeneration += 1;
+    state.layoutGeneration += 1;
     updatePlaceholderSizes();
     void prefetchPlaceholderSizes();
 
     try {
       await renderPagesWithPool(pages, token, async (pageNo, pageNode) => {
-        if (token !== state.renderToken) return;
         swapPageShell(pageNo, pageNode);
         state.renderedPages.add(pageNo);
         touchRenderedPageMru(pageNo);
@@ -1742,6 +1753,7 @@ input[type="range"] { accent-color: #4ade7f; }
     }
     state.pageSizes.clear();
     state.pageSizesGeneration += 1;
+    state.layoutGeneration += 1;
     state.renderedPages.clear();
     state.visiblePages.clear();
     buildPlaceholders();
