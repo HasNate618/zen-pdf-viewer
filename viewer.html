@@ -271,7 +271,8 @@ input[type="range"] { accent-color: #4ade7f; }
     maxCachePages: 24,
     largeDocPages: 300,
     largeDocMaxDpr: 1.75,
-    smallDocThreshold: 150,
+    smallDocThreshold: 30,
+    placeholderPrefetchSpan: 40,
     maxRenderedPages: 50,
     renderConcurrency: 3,
   };
@@ -348,6 +349,10 @@ input[type="range"] { accent-color: #4ade7f; }
   state.bookmarks = new Map();
   state.pagelessRasterZenDoc = false;
   state.svgImageZenCache = new Map();
+  state.renderInFlight = false;
+  state.renderPassId = 0;
+  state.activeRenderCenter = null;
+  state.pageSizesGeneration = 0;
 
   function clamp(v, min, max) {
     return Math.min(max, Math.max(min, v));
@@ -1551,26 +1556,39 @@ input[type="range"] { accent-color: #4ade7f; }
 
   async function renderWindow() {
     if (!state.pdfDoc) return;
-    const token = ++state.renderToken;
     const total = state.pdfDoc.numPages;
     const center = clamp(state.currentPage || 1, 1, total);
-    const start = clamp(center - perf.renderBehind, 1, total);
-    const end = clamp(center + perf.renderAhead, 1, total);
-    const order = buildRenderOrder(end - start + 1, center - start + 1)
-      .map((idx) => idx + start - 1);
-    await renderPagesWithPool(order, token, async (pageNo, pageNode) => {
+
+    // A jump changes the center and supersedes the in-flight pass; otherwise
+    // don't restart work that is already running for this page.
+    if (state.renderInFlight && state.activeRenderCenter === center) return;
+    const passId = ++state.renderPassId;
+    state.activeRenderCenter = center;
+    state.renderInFlight = true;
+    try {
+      if (state.isSmallDoc) return await renderAllPages();
+
+      const token = ++state.renderToken;
+      const start = clamp(center - perf.renderBehind, 1, total);
+      const end = clamp(center + perf.renderAhead, 1, total);
+      const order = buildRenderOrder(end - start + 1, center - start + 1)
+        .map((idx) => idx + start - 1);
+      await renderPagesWithPool(order, token, async (pageNo, pageNode) => {
+        if (token !== state.renderToken) return;
+        swapPageShell(pageNo, pageNode);
+        state.renderedPages.add(pageNo);
+        touchRenderedPageMru(pageNo);
+        enforceRenderedPageCacheLimit();
+      });
+
       if (token !== state.renderToken) return;
-      swapPageShell(pageNo, pageNode);
-      state.renderedPages.add(pageNo);
-      touchRenderedPageMru(pageNo);
-      if (!state.isSmallDoc) enforceRenderedPageCacheLimit();
-    });
-
-    if (token !== state.renderToken) return;
-
-    // For small docs, never auto-unload; for large docs, respect the cache limit
-    if (!state.isSmallDoc && state.renderedPages.size > perf.maxRenderedPages) {
-      enforceRenderedPageCacheLimit();
+      if (state.renderedPages.size > perf.maxRenderedPages) {
+        enforceRenderedPageCacheLimit();
+      }
+    } finally {
+      // Only the newest pass may clear the flag; a superseded pass must not
+      // release ownership while the newer pass is still running.
+      if (state.renderPassId === passId) state.renderInFlight = false;
     }
   }
 
@@ -1608,7 +1626,7 @@ input[type="range"] { accent-color: #4ade7f; }
         }
       }
       updateCurrentPageFromScroll();
-      if (!state.isSmallDoc) scheduleRenderWindow();
+      scheduleRenderWindow();
     }, {
       root: null,
       rootMargin: "200px 0px",
@@ -1637,7 +1655,15 @@ input[type="range"] { accent-color: #4ade7f; }
     if (!state.pdfDoc) return;
     const total = state.pdfDoc.numPages;
     const rotation = state.rotation || 0;
-    for (let i = 1; i <= total; i++) {
+    const generation = state.pageSizesGeneration;
+    // Only correct placeholder sizes near the viewport. Walking every page
+    // competes with rendering for the main thread and thrashes the page cache.
+    const center = clamp(state.currentPage || 1, 1, total);
+    const span = perf.placeholderPrefetchSpan;
+    const start = clamp(center - span, 1, total);
+    const end = clamp(center + span, 1, total);
+    for (let i = start; i <= end; i++) {
+      if (generation !== state.pageSizesGeneration) return;
       if (state.pageSizes.has(i)) continue;
       try {
         const page = await getPdfPage(i);
@@ -1688,6 +1714,7 @@ input[type="range"] { accent-color: #4ade7f; }
     for (const pageNo of pages) state.renderedPages.delete(pageNo);
 
     state.pageSizes.clear();
+    state.pageSizesGeneration += 1;
     updatePlaceholderSizes();
     void prefetchPlaceholderSizes();
 
@@ -1702,7 +1729,7 @@ input[type="range"] { accent-color: #4ade7f; }
       restoreViewportAnchorStable(anchor);
       updateDisplayScaleSnapshot();
       endRenderMutation();
-      if (!state.isSmallDoc) scheduleRenderWindow();
+      scheduleRenderWindow();
     }
   }
 
@@ -1714,19 +1741,15 @@ input[type="range"] { accent-color: #4ade7f; }
       state.pageObserver = null;
     }
     state.pageSizes.clear();
+    state.pageSizesGeneration += 1;
     state.renderedPages.clear();
     state.visiblePages.clear();
     buildPlaceholders();
-    if (state.isSmallDoc) {
-      await renderAllPages();
-      initPageObserver();
-      if (anchor) restoreViewportAnchorStable(anchor);
-      updateDisplayScaleSnapshot();
-      return;
-    }
     initPageObserver();
-    if (anchor) restoreViewportAnchorStable(anchor);
     state.renderPending = false;
+    // Restore before the render pass: a long render must not yank the view back
+    // to the anchor afterwards, discarding wherever the reader navigated.
+    if (anchor) restoreViewportAnchorStable(anchor);
     await renderWindow();
     updateDisplayScaleSnapshot();
   }
@@ -1741,6 +1764,10 @@ input[type="range"] { accent-color: #4ade7f; }
     }
     state.currentPage = pageNo;
     window.scrollTo({ top: Math.max(0, el.offsetTop - 15), behavior: smooth ? "smooth" : "auto" });
+    // Re-center the render queue on the target so a jump does not wait behind
+    // the pages before it; the new pass supersedes the in-flight one.
+    scheduleRenderWindow();
+    void prefetchPlaceholderSizes();
   }
 
   function bookmarkStorageKey() {
@@ -1810,7 +1837,7 @@ input[type="range"] { accent-color: #4ade7f; }
       scrollTimer = setTimeout(() => {
         scrollTimer = null;
         updateCurrentPageFromScroll();
-        if (!state.isSmallDoc) scheduleRenderWindow();
+        scheduleRenderWindow();
       }, 120);
     }, { passive: true });
 
