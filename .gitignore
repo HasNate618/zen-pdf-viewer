@@ -2,3 +2,4 @@
 /result-*
 *.pdf
 __pycache__/
+.pi-lens.json
