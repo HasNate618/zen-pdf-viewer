@@ -403,7 +403,8 @@ window.addEventListener('message', (e) => {
 ```
 
 Messages are sent to `window.location.origin` from inside the iframe.
- Documents with ≤150 pages render all pages upfront on open and keep them in the DOM for instant scrolling. Larger documents use dynamic windowing to preserve memory. The viewer also applies a separate large-document optimization (reduced DPR and tighter windowing) when a document has ≥300 pages (controlled by `perf.largeDocPages` in `viewer.html`). The small-doc threshold is configurable (`perf.smallDocThreshold`).
+
+Documents with ≤30 pages render all pages upfront on open and keep them in the DOM for instant scrolling. Larger documents render a window around the current page instead. Rendering is position-priority: a tight core (the current page ±2) paints first, the rest of the window only trickles in while the browser is idle, and the loop yields between pages so scrolling and input are never blocked. Documents with ≥300 pages additionally use reduced DPR and tighter windowing (controlled by `perf.largeDocPages` in `viewer.html`). The small-doc threshold is configurable (`perf.smallDocThreshold`).
 
 ---
 
@@ -433,7 +434,7 @@ To refresh the vendored files after changing the pinned version:
 4. In **Zen mode with SVG backend**, a filter-based SVG path is used for dark rendering. This keeps SVG sharpness but may look different from the older pixel-heuristic Zen filter.
 5. A high-DPI `<canvas>` path is still used when `svg=0` is set or when SVG rendering is unavailable.
 6. A **display-scale debounce** (180 ms) watches window/viewport changes. Pinch-only viewport zoom avoids full rerender in SVG mode; layout changes rerender in place to reduce flashing. A **render token** ensures stale render passes are discarded when a new one starts.
-7. **Smart page caching:** For documents with ≤150 pages, all pages are rendered upfront and kept in the DOM for instant scrolling. For larger documents (>150 pages), an LRU cache maintains up to 50 rendered pages in memory. New pages are added when scrolled into view, and the least recently used pages are unloaded when the cache exceeds the limit.
+7. **Position-priority rendering:** A tight core around the current page (±2) paints immediately, and the rest of the render window only fills in while the browser is idle, so a long render never blocks scrolling or input. Documents with ≤30 pages still render every page upfront and keep them in the DOM for instant scrolling; larger documents render a window instead, and an LRU cache keeps at most 50 pages in memory — the least recently used are unloaded when the limit is exceeded.
 
 ---
 

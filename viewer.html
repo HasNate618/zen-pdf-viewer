@@ -274,7 +274,8 @@ input[type="range"] { accent-color: #4ade7f; }
     smallDocThreshold: 30,
     placeholderPrefetchSpan: 40,
     maxRenderedPages: 50,
-    renderConcurrency: 3,
+    coreSpan: 2,
+    idleTaskTimeout: 1000,
   };
 
   const layout = {
@@ -902,13 +903,20 @@ input[type="range"] { accent-color: #4ade7f; }
     const grid = document.getElementById('keybindsText');
     if (!grid || grid.dataset.compact === '1') return;
 
-    function keysToHtml(keyStr) {
-      return keyStr.split(/,\s+/).map(k => `<kbd class="keycap">${k.trim()}</kbd>`).join('');
-    }
-
-    // Apply keycap rendering to all .keybind-key divs already in the DOM
+    // Build the keycaps as real nodes instead of interpolating a string back
+    // into innerHTML: the labels are ours, but there is no reason to reparse
+    // markup for content we control.
     grid.querySelectorAll('.keybind-key').forEach(el => {
-      el.innerHTML = keysToHtml(el.textContent.trim());
+      const labels = el.textContent.trim().split(/,\s+/);
+      const frag = document.createDocumentFragment();
+      for (const label of labels) {
+        const kbd = document.createElement('kbd');
+        kbd.className = 'keycap';
+        kbd.textContent = label.trim();
+        frag.appendChild(kbd);
+      }
+      el.textContent = '';
+      el.appendChild(frag);
     });
     grid.dataset.compact = '1';
   }
@@ -1208,15 +1216,49 @@ input[type="range"] { accent-color: #4ade7f; }
     }
   }
 
+  // SVG conversion, font inlining and text-layer DOM work are all main-thread
+  // JS, so parallel workers cannot add throughput — they only delay the page
+  // the reader is actually looking at. Keep one render in flight and hand
+  // control back to the browser between pages instead.
   function getEffectiveRenderConcurrency() {
-    const cores = navigator.hardwareConcurrency || 4;
-    if (state.largeDoc) return 1;
-    if (cores <= 2) return 1;
-    if (cores <= 4) return 2;
-    return perf.renderConcurrency;
+    return 1;
   }
 
-  async function renderPagesWithPool(pageNumbers, token, onRendered, { forceRerender = false } = {}) {
+  function yieldToBrowser() {
+    return new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  // Fringe work waits for a quiet main thread. Without requestIdleCallback the
+  // browser still gets a turn via a plain yield, so the loop stays cooperative.
+  function waitForIdle(timeoutMs) {
+    return new Promise((resolve) => {
+      if (typeof requestIdleCallback === "function") {
+        requestIdleCallback(() => resolve(), { timeout: timeoutMs });
+        return;
+      }
+      setTimeout(resolve, 0);
+    });
+  }
+
+  let decorationChain = Promise.resolve();
+
+  // Text/annotation layers build one DOM node per text chunk, so they run one at
+  // a time after the page has already painted. A shell replaced while it sat in
+  // the queue has been superseded and is skipped rather than decorated.
+  function queueDecoration(shell, decorate) {
+    decorationChain = decorationChain.then(async () => {
+      if (!shell.isConnected) return;
+      await yieldToBrowser();
+      if (!shell.isConnected) return;
+      try {
+        await decorate();
+      } catch (err) {
+        console.error("Page text/annotation decoration failed.", err);
+      }
+    });
+  }
+
+  async function renderPagesWithPool(pageNumbers, token, onRendered, { forceRerender = false, idleBetween = false } = {}) {
     const concurrency = Math.min(getEffectiveRenderConcurrency(), pageNumbers.length);
     if (concurrency === 0) return;
     const layoutGeneration = state.layoutGeneration;
@@ -1239,12 +1281,29 @@ input[type="range"] { accent-color: #4ade7f; }
         if (layoutGeneration !== state.layoutGeneration) return;
         await onRendered(pageNo, result.shell);
         if (result.decorate && layoutGeneration === state.layoutGeneration) {
-          void result.decorate();
+          queueDecoration(result.shell, result.decorate);
         }
+        // Hand control back so scroll, input and paint are never starved.
+        await (idleBetween ? waitForIdle(perf.idleTaskTimeout) : yieldToBrowser());
       }
     }
 
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  }
+
+  // The reader only ever waits for the pages they are looking at, so paint a
+  // tight core around the center straight away and trickle the rest of the
+  // window in whenever the browser has spare time. A moved center drops the
+  // fringe entirely because the newer pass bumps the render token.
+  async function renderPositionFirst(order, token, onRendered, { forceRerender = false, afterCore = null } = {}) {
+    const coreSize = Math.min(order.length, perf.coreSpan * 2 + 1);
+    const core = order.slice(0, coreSize);
+    const fringe = order.slice(coreSize);
+
+    await renderPagesWithPool(core, token, onRendered, { forceRerender });
+    if (afterCore) afterCore();
+    if (fringe.length === 0 || token !== state.renderToken) return;
+    await renderPagesWithPool(fringe, token, onRendered, { forceRerender, idleBetween: true });
   }
 
   function getAvailablePageWidth() {
@@ -1553,7 +1612,7 @@ input[type="range"] { accent-color: #4ade7f; }
       frag.appendChild(createPlaceholder(i));
     }
     container.appendChild(frag);
-    void prefetchPlaceholderSizes();
+    schedulePlaceholderSizePrefetch();
   }
 
   function scheduleRenderWindow() {
@@ -1586,7 +1645,7 @@ input[type="range"] { accent-color: #4ade7f; }
       const end = clamp(center + perf.renderAhead, 1, total);
       const order = buildRenderOrder(end - start + 1, center - start + 1)
         .map((idx) => idx + start - 1);
-      await renderPagesWithPool(order, token, async (pageNo, pageNode) => {
+      await renderPositionFirst(order, token, async (pageNo, pageNode) => {
         swapPageShell(pageNo, pageNode);
         state.renderedPages.add(pageNo);
         touchRenderedPageMru(pageNo);
@@ -1611,7 +1670,7 @@ input[type="range"] { accent-color: #4ade7f; }
     const center = clamp(state.currentPage || 1, 1, total);
     const order = buildRenderOrder(total, center);
 
-    await renderPagesWithPool(order, token, async (pageNo, pageNode) => {
+    await renderPositionFirst(order, token, async (pageNo, pageNode) => {
       swapPageShell(pageNo, pageNode);
       state.renderedPages.add(pageNo);
     });
@@ -1660,6 +1719,12 @@ input[type="range"] { accent-color: #4ade7f; }
       child.style.width = `${size.width}px`;
       child.style.height = `${size.height}px`;
     }
+  }
+
+  // Placeholder sizing is bookkeeping the reader never waits on, so it waits
+  // for a quiet main thread instead of competing with the first page paint.
+  function schedulePlaceholderSizePrefetch() {
+    void waitForIdle(perf.idleTaskTimeout).then(() => prefetchPlaceholderSizes());
   }
 
   async function prefetchPlaceholderSizes() {
@@ -1728,19 +1793,28 @@ input[type="range"] { accent-color: #4ade7f; }
     state.pageSizesGeneration += 1;
     state.layoutGeneration += 1;
     updatePlaceholderSizes();
-    void prefetchPlaceholderSizes();
+    void schedulePlaceholderSizePrefetch();
 
-    try {
-      await renderPagesWithPool(pages, token, async (pageNo, pageNode) => {
-        swapPageShell(pageNo, pageNode);
-        state.renderedPages.add(pageNo);
-        touchRenderedPageMru(pageNo);
-      }, { forceRerender: true });
-    } finally {
+    // Hand the viewport back as soon as the visible core is repainted; the
+    // off-screen remainder must not hold the reader hostage while it renders.
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
       restoreViewportAnchorStable(anchor);
       updateDisplayScaleSnapshot();
       endRenderMutation();
       scheduleRenderWindow();
+    };
+
+    try {
+      await renderPositionFirst(pages, token, async (pageNo, pageNode) => {
+        swapPageShell(pageNo, pageNode);
+        state.renderedPages.add(pageNo);
+        touchRenderedPageMru(pageNo);
+      }, { forceRerender: true, afterCore: release });
+    } finally {
+      release();
     }
   }
 

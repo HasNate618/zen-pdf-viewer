@@ -37,7 +37,7 @@ If a script is necessary, keep it small, shell-compatible, and comfortable for P
 - Verify that the keyboard shortcuts work (J/K for page navigation, z to toggle Zen mode, etc.).
 - Confirm the text layer remains selectable by dragging a pointer across text elements.
 - Watch for console errors related to PDF.js fetch or worker loading and note them in the review.
-- **Test page caching behavior:** For small PDFs (≤150 pages), scroll through and verify pages remain rendered (no placeholders). For large PDFs (>150 pages), verify that an LRU cache of ~50 pages is maintained (inspect `getLoadedPages()` in console to see cache size and which pages are loaded).
+- **Test page caching behavior:** For small PDFs (≤30 pages), scroll through and verify pages remain rendered (no placeholders). For large PDFs (>30 pages), verify that an LRU cache of ~50 pages is maintained (inspect `getLoadedPages()` in console to see cache size and which pages are loaded).
 - This flow counts as the single automated-ish test; capture any flakiness you see in the README.
 - If a regression occurs, describe the steps in README.md so the next agent can reproduce it.
 - Mention environmental assumptions (Linux desktop, Python 3 available) when you record the single test outcome.
@@ -45,8 +45,9 @@ If a script is necessary, keep it small, shell-compatible, and comfortable for P
 
 ## Manual verification tips
 Always scroll through multiple pages in pageless mode to ensure caching is sane and rendering tokens are reset.
-For small documents (≤150 pages), verify that scrolling does not cause any page unloading (check inspector or `state.renderedPages` in console).
-For large documents (>150 pages), verify that the LRU cache maintains ~50 pages (call `getLoadedPages()` in console to inspect current cache state, which shows loaded pages and cache size).
+For small documents (≤30 pages), verify that scrolling does not cause any page unloading (check inspector or `state.renderedPages` in console).
+For large documents (>30 pages), verify that the LRU cache maintains ~50 pages (call `getLoadedPages()` in console to inspect current cache state, which shows loaded pages and cache size).
+Position-priority rendering means the current page should paint before its neighbours; if a long render ever blocks scrolling, check that the loop still yields between pages and that the window fringe is gated on idle time.
 To manually unload a specific page from the cache on a large document, call `unloadPage(pageNumber)` in the browser console to trigger explicit unload.
 Rotate the document (press r) and ensure the viewport anchor is restored after renderAll runs.
 Toggle dual-page mode with d and look for layout alignment issues; the CSS grid expects centered content.
@@ -54,7 +55,7 @@ Enable Zen mode, toggle color preservation (c), and check Zen rendering behaves 
 Resize the browser window aggressively to trigger the resize debounce and verify SVG sharpness/canvas fallback DPI behavior stays appropriate.
 Try page jumps via g and G to make sure the jump-back and jump-forward stacks behave predictably.
 Use Alt+1-9 to save a bookmark slot and 1-9 to jump back to that position; verify the target still lands correctly after a resize.
-Trigger the toast dismissal flow and make sure cookies suppress repeate invites; check the console for suppressed exceptions.
+Trigger the toast dismissal flow and make sure cookies suppress repeat invites; check the console for suppressed exceptions.
 Open the keybind overlay (Esc) and ensure compactKeybindsTable still renders clean table markup.
 Use pointer drags across the text layer to confirm selection logic naturally prevents jumps when leaving text.
 Verify cross-page selection (page-1 text -> page-2 text in pageless mode) still bridges via the `selBridge` handler; same-page drags must remain fully native (no pointer override) so empty-area drags stay predictable.
