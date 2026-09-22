@@ -129,6 +129,8 @@ Checking these paths manually is the most reliable regression guard because ther
 - Run manual scroll tests to confirm `updateCurrentPageFromScroll` correctly updates `state.currentPage` after dynamic layout changes.
 - Rendering is deliberately serial: `rerenderRenderedPages` is single-flight, the render pool yields between pages, and the text-content warm-up is issued *after* `getOperatorList()`. Moving that warm-up earlier queues worker work ahead of the operator list and delays first paint.
 - `getSharedTextContent` caches text content per page (it never changes with scale or rotation), so render paths should not call `page.getTextContent()` directly.
+- Automatic anchor restores are guarded by `state.navigationSeq`: only a deliberate jump bumps it, so a new navigation entry point must increment it too, or a background pass will drag the reader back.
+- Scrolling re-centers through `scheduleRecenterFromScroll`. Do not call `scheduleRenderWindow` straight from a scroll or observer callback: `renderWindow` treats every moved center as a supersede, so eager re-centering restarts the pass before any page can finish.
 - Document any new instrumentation in README so future agents know what to expect from the JS console.
 - If canvas filtering slows rendering, adjust `applyZenFilter` heuristics rather than adding heavy instrumentation.
 
