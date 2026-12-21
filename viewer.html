@@ -446,11 +446,43 @@ input[type="range"] { accent-color: #4ade7f; }
     ];
   }
 
-  function zenRecolorRgb(r, g, b, keepImagesColor, pageBg) {
+  function liftRgbToLuma(r, g, b, targetLuma) {
+    if (pixelLumaChroma(r, g, b).luma >= targetLuma) return [r, g, b];
+    const [h, s, l] = rgbToHsl255(r, g, b);
+    let lo = l;
+    let hi = 1;
+    for (let i = 0; i < 10; i++) {
+      const mid = (lo + hi) / 2;
+      const [rr, gg, bb] = hslToRgb255(h, s, mid);
+      if (pixelLumaChroma(rr, gg, bb).luma >= targetLuma) hi = mid;
+      else lo = mid;
+    }
+    return hslToRgb255(h, s, hi);
+  }
+
+  // Dark containers (dark panels with light text) keep their dark fill so
+  // they do not flip to light panels. Their dark fill is lifted only enough
+  // to stay distinct from the Zen page shade.
+  function zenContainerRgb(r, g, b) {
+    return liftRgbToLuma(r, g, b, 34);
+  }
+
+  function zenRecolorRgb(r, g, b, keepImagesColor, pageBg, onDark = false) {
     if (pageBg?.isDark) {
       if (keepImagesColor) return [r, g, b];
       const gray = 0.299 * r + 0.587 * g + 0.114 * b;
       return [gray, gray, gray];
+    }
+    if (onDark) {
+      // Foreground over a dark container stays light; dark accents are lifted
+      // instead of being inverted to dark text on the dark panel.
+      const gray = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (!keepImagesColor) {
+        const v = gray >= 128 ? gray : 255 - gray;
+        return [v, v, v];
+      }
+      if (gray >= 128) return [r, g, b];
+      return liftRgbToLuma(r, g, b, Math.min(210, 255 - gray));
     }
     if (keepImagesColor) {
       const [h, s, l] = rgbToHsl255(r, g, b);
@@ -484,8 +516,8 @@ input[type="range"] { accent-color: #4ade7f; }
 
   const zenRecolorLutCache = new Map();
 
-  function getZenRecolorLut(keepImagesColor, pageBg) {
-    const key = `${keepImagesColor ? 1 : 0}:${pageBg?.isDark ? 1 : 0}`;
+  function getZenRecolorLut(keepImagesColor, pageBg, onDark = false) {
+    const key = `${keepImagesColor ? 1 : 0}:${pageBg?.isDark ? 1 : 0}:${onDark ? 1 : 0}`;
     if (zenRecolorLutCache.has(key)) return zenRecolorLutCache.get(key);
     const lut = new Uint8Array(32 * 32 * 32 * 3);
     for (let ri = 0; ri < 32; ri++) {
@@ -495,7 +527,7 @@ input[type="range"] { accent-color: #4ade7f; }
           const g = gi * 8 + 4;
           const b = bi * 8 + 4;
           const idx = (ri * 32 * 32 + gi * 32 + bi) * 3;
-          const [nr, ng, nb] = zenRecolorRgb(r, g, b, keepImagesColor, pageBg);
+          const [nr, ng, nb] = zenRecolorRgb(r, g, b, keepImagesColor, pageBg, onDark);
           lut[idx] = nr;
           lut[idx + 1] = ng;
           lut[idx + 2] = nb;
@@ -537,9 +569,15 @@ input[type="range"] { accent-color: #4ade7f; }
     const gs = [];
     const bs = [];
     const chromas = [];
+    let borderPixels = 0;
+    let transparentBorder = 0;
     const sampleAt = (x, y) => {
+      borderPixels++;
       const i = (y * w + x) * 4;
-      if (d[i + 3] < 4) return;
+      if (d[i + 3] < 4) {
+        transparentBorder++;
+        return;
+      }
       const r = d[i];
       const g = d[i + 1];
       const b = d[i + 2];
@@ -560,6 +598,11 @@ input[type="range"] { accent-color: #4ade7f; }
         }
       }
     }
+    // A transparent-backed raster (e.g. PDF.js's black ink + alpha stencil for
+    // an image with a soft mask) already has its background removed: the only
+    // opaque border pixels are ink, so treating them as a dark page background
+    // would make pageless erase the whole drawing.
+    if (transparentBorder * 2 > borderPixels) return null;
     if (rs.length < 12) return null;
 
     const r = Math.round(medianOf(rs));
@@ -762,45 +805,212 @@ input[type="range"] { accent-color: #4ade7f; }
     return isBackgroundPixel(r, g, b, 255, pageBg);
   }
 
-  function detectSvgBackground(svg, viewport) {
+  let svgMeasureHost = null;
+
+  // getBBox()/getCTM() only return geometry while the svg is laid out, so park
+  // it off-screen for the synchronous measurement and detach it again.
+  function withSvgLaidOut(svg, viewport, fn) {
+    if (!svgMeasureHost) {
+      svgMeasureHost = document.createElement("div");
+      svgMeasureHost.setAttribute("aria-hidden", "true");
+      svgMeasureHost.style.cssText = "position:fixed;left:-10000px;top:0;visibility:hidden;pointer-events:none;overflow:hidden;";
+      document.body.appendChild(svgMeasureHost);
+    }
     const vw = parseFloat(svg.getAttribute("width")) || viewport?.width || 0;
     const vh = parseFloat(svg.getAttribute("height")) || viewport?.height || 0;
-    let best = null;
-    let bestArea = 0;
-
-    svg.querySelectorAll("rect").forEach((el) => {
-      if (el.closest("defs")) return;
-      const w = parseFloat(el.getAttribute("width") || 0);
-      const h = parseFloat(el.getAttribute("height") || 0);
-      const area = w * h;
-      if (area <= bestArea || !vw || !vh) return;
-      if (w < vw * 0.7 || h < vh * 0.7) return;
-      const fill = el.getAttribute("fill") || el.style?.fill;
-      const rgb = parseSvgPaint(fill);
-      if (!rgb) return;
-      const { luma, chroma } = pixelLumaChroma(rgb[0], rgb[1], rgb[2]);
-      if (chroma > zen.paperChromaMax + 8) return;
-      bestArea = area;
-      best = { r: rgb[0], g: rgb[1], b: rgb[2], luma, chroma, isDark: luma < 128 };
-    });
-
-    return best;
+    svgMeasureHost.style.width = `${vw}px`;
+    svgMeasureHost.style.height = `${vh}px`;
+    svgMeasureHost.appendChild(svg);
+    try {
+      return fn();
+    } finally {
+      svg.remove();
+    }
   }
 
-  function clearPageBackgroundRect(svg, viewport, pageBg) {
-    if (!pageBg) return;
-    const vw = parseFloat(svg.getAttribute("width")) || viewport?.width || 0;
-    const vh = parseFloat(svg.getAttribute("height")) || viewport?.height || 0;
-    svg.querySelectorAll("rect").forEach((el) => {
-      if (el.closest("defs")) return;
-      const w = parseFloat(el.getAttribute("width") || 0);
-      const h = parseFloat(el.getAttribute("height") || 0);
-      if (!vw || !vh || w < vw * 0.7 || h < vh * 0.7) return;
-      const fill = el.getAttribute("fill") || el.style?.fill;
-      if (!paintMatchesBackground(fill, pageBg)) return;
-      el.setAttribute("fill", "none");
-      el.setAttribute("fill-opacity", "0");
-      if (el.style) el.style.fill = "none";
+  function svgElementPageRect(el) {
+    let box;
+    try {
+      box = el.getBBox();
+    } catch (e) {
+      return null;
+    }
+    if (!box || !box.width || !box.height) return null;
+    const m = el.getCTM();
+    if (!m) return null;
+    const x1 = box.x;
+    const y1 = box.y;
+    const x2 = box.x + box.width;
+    const y2 = box.y + box.height;
+    const corners = [[x1, y1], [x2, y1], [x1, y2], [x2, y2]].map(([x, y]) => [
+      m.a * x + m.c * y + m.e,
+      m.b * x + m.d * y + m.f,
+    ]);
+    const minX = Math.min(...corners.map((p) => p[0]));
+    const maxX = Math.max(...corners.map((p) => p[0]));
+    const minY = Math.min(...corners.map((p) => p[1]));
+    const maxY = Math.max(...corners.map((p) => p[1]));
+    return { left: minX, top: minY, width: maxX - minX, height: maxY - minY };
+  }
+
+  function svgPaintFromLut(value, lut) {
+    if (!value || value === "none" || value.startsWith("url(")) return null;
+    const rgba = value.match(/^rgba\(([^)]+)\)$/i);
+    if (rgba) {
+      const parts = rgba[1].split(/[\s,/]+/).filter(Boolean);
+      if (parts.length >= 4 && parseFloat(parts[3]) === 0) return null;
+    }
+    const rgb = parseSvgPaint(value);
+    if (!rgb) return null;
+    const idx = ((rgb[0] >> 3) * 1024 + (rgb[1] >> 3) * 32 + (rgb[2] >> 3)) * 3;
+    return `rgb(${lut[idx]}, ${lut[idx + 1]}, ${lut[idx + 2]})`;
+  }
+
+  // Measures the page background and recolours vector paints in place with the
+  // same LUT the canvas/images use, so SVG Zen keeps the same colours and
+  // avoids putting a CSS filter on every element.
+  function prepareSvgZenStyle(svg, viewport, keepImagesColor) {
+    return withSvgLaidOut(svg, viewport, () => {
+      const vw = parseFloat(svg.getAttribute("width")) || viewport?.width || 0;
+      const vh = parseFloat(svg.getAttribute("height")) || viewport?.height || 0;
+      let pageBg = null;
+      let bestArea = 0;
+      const bgCandidates = [];
+      const rectCache = new Map();
+      const pageRect = (el) => {
+        if (!rectCache.has(el)) rectCache.set(el, svgElementPageRect(el));
+        return rectCache.get(el);
+      };
+      if (vw && vh) {
+        svg.querySelectorAll("rect, path, polygon, ellipse, circle").forEach((el) => {
+          if (el.closest("defs") || el.closest("image")) return;
+          const fill = el.getAttribute("fill") || el.style?.fill || getComputedStyle(el).fill;
+          const rgb = parseSvgPaint(fill);
+          if (!rgb) return;
+          const { luma, chroma } = pixelLumaChroma(rgb[0], rgb[1], rgb[2]);
+          if (chroma > zen.paperChromaMax + 8) return;
+          const rect = pageRect(el);
+          if (!rect || rect.width < vw * 0.7 || rect.height < vh * 0.7) return;
+          bgCandidates.push({ el, rgb });
+          const area = rect.width * rect.height;
+          if (area <= bestArea) return;
+          bestArea = area;
+          pageBg = { r: rgb[0], g: rgb[1], b: rgb[2], luma, chroma, isDark: luma < 128 };
+        });
+      }
+
+      // Only full-page background shapes are paper: white text or cards sitting
+      // on a coloured shape are foreground and must be recoloured, not erased.
+      const backgroundTouched = new WeakSet();
+      if (pageBg) {
+        const bgPaint = state.pageless ? "none" : `rgb(${zen.pageShade}, ${zen.pageShade}, ${zen.pageShade})`;
+        const bgOpacity = state.pageless ? "0" : "1";
+        for (const { el, rgb } of bgCandidates) {
+          if (!isBackgroundPixel(rgb[0], rgb[1], rgb[2], 255, pageBg)) continue;
+          el.setAttribute("fill", bgPaint);
+          el.setAttribute("fill-opacity", bgOpacity);
+          if (el.style) el.style.fill = bgPaint;
+          backgroundTouched.add(el);
+        }
+      }
+
+      // Large dark filled shapes are containers (dark panels, banners, callout
+      // boxes), not ink. Keep them dark and flip their foreground to the
+      // on-dark LUT so dark-background/light-text designs stay that way.
+      const containers = [];
+      const containerEls = new WeakSet();
+      if (vw && vh) {
+        const pageArea = vw * vh;
+        svg.querySelectorAll("rect, path, polygon, ellipse, circle").forEach((el) => {
+          if (el.closest("defs") || el.closest("image") || backgroundTouched.has(el)) return;
+          const rect = pageRect(el);
+          if (!rect || rect.width < vw * 0.07 || rect.height < vh * 0.07) return;
+          if (rect.width * rect.height < pageArea * 0.01) return;
+          const cs = getComputedStyle(el);
+          const rgb = parseSvgPaint(cs.fill);
+          if (!rgb || parseFloat(cs.fillOpacity) < 0.8) return;
+          const { luma } = pixelLumaChroma(rgb[0], rgb[1], rgb[2]);
+          if (luma >= 140) return;
+          const container = { el, rect, rgb };
+          containers.push(container);
+          containerEls.add(el);
+        });
+      }
+
+      const normalLut = getZenRecolorLut(keepImagesColor, pageBg);
+      const onDarkLut = containers.length ? getZenRecolorLut(keepImagesColor, pageBg, true) : null;
+      const rectsClose = (a, b) => (
+        Math.abs(a.left - b.left) <= 3 &&
+        Math.abs(a.top - b.top) <= 3 &&
+        Math.abs(a.width - b.width) <= 3 &&
+        Math.abs(a.height - b.height) <= 3
+      );
+      // Snapshot computed paints before changing any of them: children inherit
+      // fill/stroke from their groups, so a live read after a parent update
+      // would recolour the same inherited colour twice.
+      const jobs = [];
+      svg.querySelectorAll("path, rect, polygon, circle, ellipse, line, polyline, text, tspan, use, g").forEach((el) => {
+        if (el.closest("defs") || el.closest("image") || backgroundTouched.has(el) || containerEls.has(el)) return;
+        const cs = getComputedStyle(el);
+        const fill = cs.fill;
+        const stroke = cs.stroke;
+        if ((!fill || fill === "none") && (!stroke || stroke === "none")) return;
+        const rect = pageRect(el);
+        let onDark = false;
+        let borderContainer = null;
+        if (rect && containers.length) {
+          const isText = el.localName === "text" || el.localName === "tspan";
+          const cx = rect.left + rect.width / 2;
+          const cy = rect.top + rect.height / 2;
+          for (const c of containers) {
+            let inRect;
+            if (isText) {
+              // Text can overflow a dark panel: classify the whole text box
+              // on any overlap so spilled lines stay light rather than
+              // flipping dark on the dark page.
+              inRect = (
+                rect.left < c.rect.left + c.rect.width &&
+                rect.left + rect.width > c.rect.left &&
+                rect.top < c.rect.top + c.rect.height &&
+                rect.top + rect.height > c.rect.top
+              );
+            } else {
+              inRect = (
+                cx >= c.rect.left - 1 && cx <= c.rect.left + c.rect.width + 1 &&
+                cy >= c.rect.top - 1 && cy <= c.rect.top + c.rect.height + 1
+              );
+            }
+            if (!inRect) continue;
+            if (!isText && (!fill || fill === "none") && rectsClose(rect, c.rect)) borderContainer = c;
+            else onDark = true;
+            break;
+          }
+        }
+        jobs.push({ el, fill, stroke, onDark, borderContainer });
+      });
+
+      for (const c of containers) {
+        const [cr, cg, cb] = zenContainerRgb(c.rgb[0], c.rgb[1], c.rgb[2]);
+        const paint = `rgb(${cr}, ${cg}, ${cb})`;
+        c.el.setAttribute("fill", paint);
+        if (c.el.style) c.el.style.fill = paint;
+      }
+      for (const job of jobs) {
+        if (job.borderContainer) {
+          const srgb = parseSvgPaint(job.stroke);
+          if (srgb) {
+            const [sr, sg, sb] = zenContainerRgb(srgb[0], srgb[1], srgb[2]);
+            job.el.style.stroke = `rgb(${sr}, ${sg}, ${sb})`;
+          }
+          continue;
+        }
+        const lut = job.onDark ? onDarkLut : normalLut;
+        const fill = svgPaintFromLut(job.fill, lut);
+        if (fill) job.el.style.fill = fill;
+        const stroke = svgPaintFromLut(job.stroke, lut);
+        if (stroke) job.el.style.stroke = stroke;
+      }
+      return pageBg;
     });
   }
 
@@ -846,18 +1056,6 @@ input[type="range"] { accent-color: #4ade7f; }
     }
   }
 
-  function clearBackgroundSvgPaints(svg, pageBg) {
-    const paintAttrs = ["fill", "stroke"];
-    svg.querySelectorAll("*").forEach((el) => {
-      for (const attr of paintAttrs) {
-        const val = el.getAttribute(attr) || el.style?.[attr];
-        if (!paintMatchesBackground(val, pageBg)) continue;
-        el.setAttribute(attr, "none");
-        if (attr === "fill") el.setAttribute("fill-opacity", "0");
-        if (el.style) el.style[attr] = "none";
-      }
-    });
-  }
 
   async function applyZenToSvgImages(svg, keepImagesColor, { pagelessRaster = false } = {}) {
     const images = [...svg.querySelectorAll("image")];
@@ -914,24 +1112,16 @@ input[type="range"] { accent-color: #4ade7f; }
 
   async function applySvgZenStyle(svg, keepImagesColor, viewport) {
     svg.style.filter = "";
-    const pageBg = detectSvgBackground(svg, viewport);
     const pagelessRaster = state.pageless && svgNeedsPagelessRasterZen(svg, viewport);
 
-    if (state.pageless) {
-      clearPageBackgroundRect(svg, viewport, pageBg);
-    } else {
-      clearBackgroundSvgPaints(svg, pageBg);
-    }
+    const pageBg = prepareSvgZenStyle(svg, viewport, keepImagesColor);
 
     await applyZenToSvgImages(svg, keepImagesColor, { pagelessRaster });
 
+    // Images the canvas pass could not rewrite still fall back to CSS filters.
     const monoFilter = zen.filterMono;
     const colorFilter = zen.filterKeepHue;
-    const vectorFilter = pageBg?.isDark
-      ? (keepImagesColor ? "" : zen.filterGrayscale)
-      : monoFilter;
     const imageFilter = keepImagesColor ? colorFilter : monoFilter;
-
     svg.querySelectorAll("image").forEach((img) => {
       if (img.getAttribute("href")?.startsWith("data:")) return;
       if (pageBg?.isDark) {
@@ -939,19 +1129,6 @@ input[type="range"] { accent-color: #4ade7f; }
         return;
       }
       applySvgElementFilter(img, imageFilter);
-    });
-
-    const vectorTags = "path, rect, polygon, circle, ellipse, line, polyline, text, tspan, use";
-    svg.querySelectorAll(vectorTags).forEach((el) => {
-      if (el.closest("image")) return;
-      applySvgElementFilter(el, vectorFilter);
-    });
-
-    svg.querySelectorAll("g").forEach((group) => {
-      if (group.closest("defs")) return;
-      if (group.querySelector("image")) return;
-      if (group.querySelector(vectorTags)) return;
-      applySvgElementFilter(group, vectorFilter);
     });
   }
 
@@ -2392,6 +2569,8 @@ input[type="range"] { accent-color: #4ade7f; }
        if (e.key === 'r' && !e.ctrlKey) { state.rotation = (state.rotation + 90) % 360; await adjustScaleToMode(); await resetAndRender(); alignFitWidthView(); e.preventDefault(); return; }
        if (e.key === 'z') {
          state.zenMode = !state.zenMode;
+         // Normal mode goes back to paginated layout; Zen defaults to pageless.
+         state.pageless = state.zenMode;
          await applyViewerModeChange({ adjustScale: true });
          e.preventDefault();
          return;

@@ -51,7 +51,7 @@ Position-priority rendering means the current page should paint before its neigh
 To manually unload a specific page from the cache on a large document, call `unloadPage(pageNumber)` in the browser console to trigger explicit unload.
 Rotate the document (press r) and ensure the viewport anchor is restored after renderAll runs.
 Toggle dual-page mode with d and look for layout alignment issues; the CSS grid expects centered content.
-Enable Zen mode, toggle color preservation (c), and check Zen rendering behaves as expected (SVG filter path or canvas fallback path).
+Enable Zen mode, toggle color preservation (c), and check Zen rendering behaves as expected (SVG vector recolour path or canvas fallback path). Verify pageless toggling (p) flips page backgrounds between transparent and the dark page shade, and that toggling Zen (z) returns to paginated normal mode.
 Resize the browser window aggressively to trigger the resize debounce and verify SVG sharpness/canvas fallback DPI behavior stays appropriate.
 Try page jumps via g and G to make sure the jump-back and jump-forward stacks behave predictably.
 Use Alt+1-9 to save a bookmark slot and 1-9 to jump back to that position; verify the target still lands correctly after a resize.
