@@ -391,6 +391,7 @@ When `embed=1`:
 - **Tab** with no Alt+1–9 bookmarks posts `{ type: 'zenpdf-tab' }`.
 - **`q`** quit is disabled.
 - **`credentials`** defaults to on so cookie-authenticated PDF URLs work (override with `credentials=0`).
+- The page actually on screen is reported to the parent as it changes (see below).
 
 Parent listener example:
 
@@ -399,10 +400,34 @@ window.addEventListener('message', (e) => {
   if (e.origin !== window.location.origin) return;
   if (e.data?.type === 'zenpdf-escape') { /* return focus to app chrome */ }
   if (e.data?.type === 'zenpdf-tab') { /* move focus to previous control */ }
+  if (e.data?.type === 'zenpdf-page') {
+    // { page, pageCount } — what the reader is looking at right now
+    setVisiblePage(e.data.page);
+  }
 });
 ```
 
 Messages are sent to `window.location.origin` from inside the iframe.
+
+**Parent → viewer.** The host can move the reader without reloading the iframe — useful when a host-side citation or search result points at a page of the document already open:
+
+```js
+iframe.contentWindow.postMessage(
+  { type: 'zenpdf-goto-page', page: 12 },
+  window.location.origin,
+);
+```
+
+| Message | Direction | Payload | Meaning |
+|---------|-----------|---------|---------|
+| `zenpdf-escape` | viewer → host | — | Escape pressed with no overlay open |
+| `zenpdf-tab` | viewer → host | — | Tab pressed with no bookmarks assigned |
+| `zenpdf-page` | viewer → host | `{ page, pageCount }` | Visible page changed |
+| `zenpdf-goto-page` | host → viewer | `{ page }` | Jump to a page in place, no reload |
+
+`zenpdf-page` is emitted on load, after a deliberate jump, and once scrolling settles on a different page. It is deduplicated: scrolling that stays within one page sends nothing, so a host can treat each message as a real page change.
+
+Inbound `zenpdf-goto-page` is ignored unless `embed=1` and the message origin matches the viewer's own origin.
 
 Documents with ≤30 pages render all pages upfront on open and keep them in the DOM for instant scrolling. Larger documents render a window around the current page instead. Rendering is position-priority: a tight core (the current page ±2) paints first, the rest of the window only trickles in while the browser is idle, and the loop yields between pages so scrolling and input are never blocked. Documents with ≥300 pages additionally use reduced DPR and tighter windowing (controlled by `perf.largeDocPages` in `viewer.html`). The small-doc threshold is configurable (`perf.smallDocThreshold`).
 
@@ -462,7 +487,7 @@ Ensure `vendor/pdf.worker.min.js` was copied into the temp session (re-run the i
 Some PDF.js bundles/browser combinations may not expose SVG rendering APIs. The viewer logs a console warning/error and falls back to canvas rendering automatically; use `svg=0` to force canvas explicitly.
 
 **Zen mode looks different than before**
-Zen recolor uses zathura-style lightness inversion (`recolor-keephue`) when color is enabled, with separate SVG handling for images vs vector text. Near-white paper and anti-aliased fringes are made transparent in pageless mode before recoloring.
+Zen recolor uses zathura-style lightness inversion (`recolor-keephue`) when color is enabled, with separate SVG handling for images vs vector text. Near-white paper and anti-aliased fringes are made transparent in pageless mode before recoloring. HSL lightness inversion alone leaves saturated mid-lightness ink (e.g. pure blue links baked into an image) unchanged, so dark ink is lifted to a readable lightness while keeping its hue.
 
 **Server starts but browser does not open**
 On Linux the launcher uses `xdg-open`; on macOS it uses `open`. If neither is available you will see an error. Copy the printed URL from the terminal and open it manually in any browser.
