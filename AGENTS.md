@@ -131,6 +131,8 @@ Checking these paths manually is the most reliable regression guard because ther
 - `getSharedTextContent` caches text content per page (it never changes with scale or rotation), so render paths should not call `page.getTextContent()` directly.
 - Automatic anchor restores are guarded by `state.navigationSeq`: only a deliberate jump bumps it, so a new navigation entry point must increment it too, or a background pass will drag the reader back.
 - Scrolling re-centers through `scheduleRecenterFromScroll`. Do not call `scheduleRenderWindow` straight from a scroll or observer callback: `renderWindow` treats every moved center as a supersede, so eager re-centering restarts the pass before any page can finish.
+- SVG rendering depends on `fontExtraProperties: true` in `getDocument()`; without it `SVGGraphics` throws on the first font and the viewer silently falls back to canvas. Font-face rules are hoisted into one document-level `<style>` by `shareSvgFontFaces`.
+- `zen-server.py` answers single HTTP byte ranges (206/416) and advertises `Accept-Ranges: bytes`; keep that working if you touch the handler, because PDF.js uses it to start large documents incrementally.
 - Document any new instrumentation in README so future agents know what to expect from the JS console.
 - If canvas filtering slows rendering, adjust `applyZenFilter` heuristics rather than adding heavy instrumentation.
 

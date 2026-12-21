@@ -453,13 +453,13 @@ To refresh the vendored files after changing the pinned version:
 
 ## How It Works
 
-1. The **launcher** (`launch.sh` / `launch.ps1`) copies the requested PDF into a temporary directory alongside `viewer.html`, then starts `zen-server.py` bound to `127.0.0.1` on an ephemeral port (port 0 bind, no race). The server exits automatically after 30 minutes without requests.
-2. **PDF.js** (bundled in `vendor/`) parses each page and renders it as **SVG by default** for vector-sharp browser/pinch zoom.
+1. The **launcher** (`launch.sh` / `launch.ps1`) copies the requested PDF into a temporary directory alongside `viewer.html`, then starts `zen-server.py` bound to `127.0.0.1` on an ephemeral port (port 0 bind, no race). The server exits automatically after 30 minutes without requests and supports HTTP byte ranges so PDF.js can start a large document before the whole file arrives.
+2. **PDF.js** (bundled in `vendor/`) parses each page and renders it as **SVG by default** for vector-sharp browser/pinch zoom. `fontExtraProperties: true` supplies the font data `SVGGraphics` needs, and font-face rules are shared in one document-level `<style>` instead of being duplicated in every page SVG.
 3. A **text layer** is rendered on top using `renderTextLayer`, making text selectable and copyable. Text content is fetched once per page and cached (it never changes with scale or rotation), and the fetch is started after the page's operator list so the PDF.js worker parses text while the main thread converts the page to SVG.
 4. In **Zen mode with SVG backend**, a filter-based SVG path is used for dark rendering. This keeps SVG sharpness but may look different from the older pixel-heuristic Zen filter.
 5. A high-DPI `<canvas>` path is still used when `svg=0` is set or when SVG rendering is unavailable.
 6. A **display-scale debounce** (180 ms) watches window/viewport changes. Pinch-only viewport zoom avoids full rerender in SVG mode; layout changes rerender in place to reduce flashing. A **render token** ensures stale render passes are discarded when a new one starts.
-7. **Position-priority rendering:** A tight core around the current page (±2) paints immediately, and the rest of the render window only fills in while the browser is idle, so a long render never blocks scrolling or input. Documents with ≤30 pages still render every page upfront and keep them in the DOM for instant scrolling; larger documents render a window instead, and an LRU cache keeps at most 50 pages in memory — the least recently used are unloaded when the limit is exceeded.
+7. **Position-priority rendering:** A tight core around the current page (±2) paints immediately, and the rest of the render window only fills in while the browser is idle, so a long render never blocks scrolling or input. Documents with ≤30 pages still render every page upfront and keep them in the DOM for instant scrolling; larger documents render a window instead, and an LRU cache keeps at most 50 pages in memory — the least recently used are unloaded when the limit is exceeded, and their PDF.js page resources are cleaned up. Off-screen page shells use `content-visibility: auto` so the browser skips painting them.
 
 ---
 
