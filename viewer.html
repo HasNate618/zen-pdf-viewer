@@ -569,6 +569,9 @@ input[type="range"] { accent-color: #4ade7f; }
     const gs = [];
     const bs = [];
     const chromas = [];
+    const allR = [];
+    const allG = [];
+    const allB = [];
     let borderPixels = 0;
     let transparentBorder = 0;
     const sampleAt = (x, y) => {
@@ -581,6 +584,9 @@ input[type="range"] { accent-color: #4ade7f; }
       const r = d[i];
       const g = d[i + 1];
       const b = d[i + 2];
+      allR.push(r);
+      allG.push(g);
+      allB.push(b);
       const max = r > g ? (r > b ? r : b) : (g > b ? g : b);
       const min = r < g ? (r < b ? r : b) : (g < b ? g : b);
       const chroma = max - min;
@@ -603,22 +609,42 @@ input[type="range"] { accent-color: #4ade7f; }
     // opaque border pixels are ink, so treating them as a dark page background
     // would make pageless erase the whole drawing.
     if (transparentBorder * 2 > borderPixels) return null;
-    if (rs.length < 12) return null;
-
-    const r = Math.round(medianOf(rs));
-    const g = Math.round(medianOf(gs));
-    const b = Math.round(medianOf(bs));
-    const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    const chroma = Math.max(r, g, b) - Math.min(r, g, b);
-    const isDark = luma < 128;
-    let matching = 0;
-    for (let s = 0; s < rs.length; s++) {
-      if (chromas[s] > zen.paperChromaMax + 6) continue;
-      if (rgbDistance(rs[s], gs[s], bs[s], r, g, b) <= zen.bgRgbTol) matching++;
+    if (rs.length >= 12) {
+      const r = Math.round(medianOf(rs));
+      const g = Math.round(medianOf(gs));
+      const b = Math.round(medianOf(bs));
+      const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      const isDark = luma < 128;
+      let matching = 0;
+      for (let s = 0; s < rs.length; s++) {
+        if (chromas[s] > zen.paperChromaMax + 6) continue;
+        if (rgbDistance(rs[s], gs[s], bs[s], r, g, b) <= zen.bgRgbTol) matching++;
+      }
+      if (matching / rs.length >= zen.bgEdgeCoverageMin) {
+        return { r, g, b, luma, chroma, isDark };
+      }
     }
-    if (matching / rs.length < zen.bgEdgeCoverageMin) return null;
 
-    return { r, g, b, luma, chroma, isDark };
+    // Saturated dark slide backgrounds (deep blue, etc.) are rejected by the
+    // low-chroma paper sampler above; detect a uniform dark border separately.
+    if (allR.length >= 12) {
+      const r = Math.round(medianOf(allR));
+      const g = Math.round(medianOf(allG));
+      const b = Math.round(medianOf(allB));
+      const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      if (luma < 96 && chroma > zen.paperChromaMax + 10) {
+        let near = 0;
+        for (let s = 0; s < allR.length; s++) {
+          if (rgbDistance(allR[s], allG[s], allB[s], r, g, b) <= 60) near++;
+        }
+        if (near / allR.length >= zen.bgEdgeCoverageMin) {
+          return { r, g, b, luma, chroma, isDark: true };
+        }
+      }
+    }
+    return null;
   }
 
   function isBackgroundPixel(r, g, b, a, pageBg) {
@@ -710,20 +736,34 @@ input[type="range"] { accent-color: #4ade7f; }
     return mask;
   }
 
-  function applyZenFilter(ctx, w, h, keepImagesColor, { pagelessRaster = false } = {}) {
+  function applyZenFilter(ctx, w, h, keepImagesColor, { pagelessRaster = false, forceOnDark = false } = {}) {
     const img = ctx.getImageData(0, 0, w, h);
     const d = img.data;
     const pageBg = detectCanvasBackground(d, w, h);
     const usePagelessRaster = state.pageless && pagelessRaster;
+    // Transparent light-glyph images sitting on a dark container keep their
+    // light foreground instead of being erased as paper. Dark stencil artwork
+    // uses the normal LUT so it still inverts to light ink.
+    let transparentForeground = false;
+    if (forceOnDark && !pageBg && w > 2 && h > 2) {
+      let opaque = 0;
+      let light = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        if (d[i + 3] < 16) continue;
+        opaque++;
+        if (0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2] >= 128) light++;
+      }
+      transparentForeground = opaque > 0 && light >= opaque * 0.6;
+    }
 
-    if (usePagelessRaster && w > 2 && h > 2) {
+    if (!transparentForeground && usePagelessRaster && w > 2 && h > 2) {
       // Fringe expansion eats text anti-aliasing; strict paper mask only in pageless raster pages.
       const bgMask = buildBackgroundMask(d, w, h, pageBg, { includeFringe: false, strictPaper: true });
       for (let p = 0; p < w * h; p++) {
         if (!bgMask[p]) continue;
         applyPaperTreatment(d, p * 4);
       }
-    } else if (state.pageless && w > 2 && h > 2) {
+    } else if (!transparentForeground && state.pageless && w > 2 && h > 2) {
       const bgMask = buildBackgroundMask(d, w, h, pageBg);
       for (let p = 0; p < w * h; p++) {
         if (!bgMask[p]) continue;
@@ -733,7 +773,7 @@ input[type="range"] { accent-color: #4ade7f; }
 
     // Scanned raster pages always invert; vector slides keep normal dark-bg handling.
     const recolorBg = (usePagelessRaster && pageBg) ? { ...pageBg, isDark: false } : pageBg;
-    const recolorLut = getZenRecolorLut(keepImagesColor, recolorBg);
+    const recolorLut = getZenRecolorLut(keepImagesColor, recolorBg, transparentForeground);
     const pageless = state.pageless;
 
     for (let i = 0; i < d.length; i += 4) {
@@ -744,7 +784,7 @@ input[type="range"] { accent-color: #4ade7f; }
       const g = d[i + 1];
       const b = d[i + 2];
 
-      if (!pageless && isBackgroundPixel(r, g, b, a, pageBg)) {
+      if (!transparentForeground && !pageless && isBackgroundPixel(r, g, b, a, pageBg)) {
         applyPaperTreatment(d, i);
         continue;
       }
@@ -758,7 +798,7 @@ input[type="range"] { accent-color: #4ade7f; }
       d[i + 1] = ng;
       d[i + 2] = nb;
 
-      if (pageless && !usePagelessRaster && !pageBg?.isDark) {
+      if (!transparentForeground && pageless && !usePagelessRaster && !pageBg?.isDark) {
         const postLuma = 0.2126 * nr + 0.7152 * ng + 0.0722 * nb;
         if (postLuma < 14) d[i + 3] = 0;
       }
@@ -874,7 +914,7 @@ input[type="range"] { accent-color: #4ade7f; }
       const vw = parseFloat(svg.getAttribute("width")) || viewport?.width || 0;
       const vh = parseFloat(svg.getAttribute("height")) || viewport?.height || 0;
       let pageBg = null;
-      let bestArea = 0;
+      let maxBgArea = 0;
       const bgCandidates = [];
       const rectCache = new Map();
       const pageRect = (el) => {
@@ -891,27 +931,51 @@ input[type="range"] { accent-color: #4ade7f; }
           if (chroma > zen.paperChromaMax + 8) return;
           const rect = pageRect(el);
           if (!rect || rect.width < vw * 0.7 || rect.height < vh * 0.7) return;
-          bgCandidates.push({ el, rgb });
           const area = rect.width * rect.height;
-          if (area <= bestArea) return;
-          bestArea = area;
-          pageBg = { r: rgb[0], g: rgb[1], b: rgb[2], luma, chroma, isDark: luma < 128 };
+          bgCandidates.push({ el, rgb, luma, chroma, area });
+          if (area > maxBgArea) maxBgArea = area;
         });
+      }
+      // Full-page background layers can stack (white paper, a full-page matte,
+      // another white sheet). Use the topmost near-equal layer for the page
+      // colour, and treat all of those layers as paper.
+      let topBgEl = null;
+      if (bgCandidates.length) {
+        let chosen = bgCandidates[0];
+        for (const c of bgCandidates) {
+          if (c.area >= maxBgArea * 0.98) chosen = c;
+        }
+        topBgEl = chosen.el;
+        pageBg = {
+          r: chosen.rgb[0], g: chosen.rgb[1], b: chosen.rgb[2],
+          luma: chosen.luma, chroma: chosen.chroma, isDark: chosen.luma < 128,
+        };
       }
 
       // Only full-page background shapes are paper: white text or cards sitting
       // on a coloured shape are foreground and must be recoloured, not erased.
       const backgroundTouched = new WeakSet();
-      if (pageBg) {
+      if (bgCandidates.length) {
         const bgPaint = state.pageless ? "none" : `rgb(${zen.pageShade}, ${zen.pageShade}, ${zen.pageShade})`;
         const bgOpacity = state.pageless ? "0" : "1";
-        for (const { el, rgb } of bgCandidates) {
-          if (!isBackgroundPixel(rgb[0], rgb[1], rgb[2], 255, pageBg)) continue;
+        for (const { el } of bgCandidates) {
           el.setAttribute("fill", bgPaint);
           el.setAttribute("fill-opacity", bgOpacity);
           if (el.style) el.style.fill = bgPaint;
           backgroundTouched.add(el);
         }
+      }
+
+      // Anything painted before the topmost full-page paper sheet was hidden
+      // underneath it in the original. Suppress it in pageless mode too so
+      // transparent paper does not expose underlying background artwork.
+      if (state.pageless && topBgEl) {
+        svg.querySelectorAll("*").forEach((el) => {
+          if (el.closest("defs") || el === topBgEl || el.contains(topBgEl)) return;
+          if (el.compareDocumentPosition(topBgEl) & Node.DOCUMENT_POSITION_FOLLOWING) {
+            el.style.display = "none";
+          }
+        });
       }
 
       // Large dark filled shapes are containers (dark panels, banners, callout
@@ -924,16 +988,35 @@ input[type="range"] { accent-color: #4ade7f; }
         svg.querySelectorAll("rect, path, polygon, ellipse, circle").forEach((el) => {
           if (el.closest("defs") || el.closest("image") || backgroundTouched.has(el)) return;
           const rect = pageRect(el);
-          if (!rect || rect.width < vw * 0.07 || rect.height < vh * 0.07) return;
-          if (rect.width * rect.height < pageArea * 0.01) return;
+          if (!rect || rect.width < vw * 0.04 || rect.height < vh * 0.04) return;
+          if (rect.width * rect.height < pageArea * 0.003) return;
           const cs = getComputedStyle(el);
           const rgb = parseSvgPaint(cs.fill);
           if (!rgb || parseFloat(cs.fillOpacity) < 0.8) return;
           const { luma } = pixelLumaChroma(rgb[0], rgb[1], rgb[2]);
-          if (luma >= 140) return;
+          if (luma >= 100) return;
           const container = { el, rect, rgb };
           containers.push(container);
           containerEls.add(el);
+        });
+      }
+
+      if (containers.length) {
+        svg.querySelectorAll("image").forEach((img) => {
+          if (img.closest("defs")) return;
+          const rect = pageRect(img);
+          if (!rect) return;
+          const cx = rect.left + rect.width / 2;
+          const cy = rect.top + rect.height / 2;
+          for (const c of containers) {
+            if (
+              cx >= c.rect.left - 1 && cx <= c.rect.left + c.rect.width + 1 &&
+              cy >= c.rect.top - 1 && cy <= c.rect.top + c.rect.height + 1
+            ) {
+              img.setAttribute("data-zen-on-dark", "1");
+              break;
+            }
+          }
         });
       }
 
@@ -981,8 +1064,18 @@ input[type="range"] { accent-color: #4ade7f; }
               );
             }
             if (!inRect) continue;
-            if (!isText && (!fill || fill === "none") && rectsClose(rect, c.rect)) borderContainer = c;
-            else onDark = true;
+            if (!isText && (!fill || fill === "none") && rectsClose(rect, c.rect)) {
+              borderContainer = c;
+            } else if (isText) {
+              onDark = true;
+            } else {
+              // Coloured light panels inside a dark container are nested
+              // surfaces (cards, screenshots), so let the normal LUT invert
+              // them; neutral foreground marks and white figures stay light.
+              const paintRgb = parseSvgPaint(fill !== "none" ? fill : stroke);
+              const neutral = paintRgb && pixelLumaChroma(paintRgb[0], paintRgb[1], paintRgb[2]).chroma <= zen.paperChromaMax + 8;
+              onDark = Boolean(neutral);
+            }
             break;
           }
         }
@@ -1063,7 +1156,8 @@ input[type="range"] { accent-color: #4ade7f; }
       const href = img.getAttribute("href") || img.getAttribute("xlink:href");
       if (!href || href.startsWith("#")) return;
 
-      const cacheKey = `${keepImagesColor ? 1 : 0}:${state.pageless ? 1 : 0}:${pagelessRaster ? 1 : 0}:${href}`;
+      const onDarkImage = img.getAttribute("data-zen-on-dark") === "1";
+      const cacheKey = `${keepImagesColor ? 1 : 0}:${state.pageless ? 1 : 0}:${pagelessRaster ? 1 : 0}:${onDarkImage ? 1 : 0}:${href}`;
       const cached = state.svgImageZenCache.get(cacheKey);
       if (cached) {
         img.setAttribute("href", cached);
@@ -1087,7 +1181,7 @@ input[type="range"] { accent-color: #4ade7f; }
         imageEl.src = href;
       });
       ctx.drawImage(imageEl, 0, 0, w, h);
-      applyZenFilter(ctx, w, h, keepImagesColor, { pagelessRaster });
+      applyZenFilter(ctx, w, h, keepImagesColor, { pagelessRaster, forceOnDark: onDarkImage });
       const dataUrl = canvas.toDataURL("image/png");
       state.svgImageZenCache.set(cacheKey, dataUrl);
       // Both keys and values are full data URLs, so an unbounded map grows with
